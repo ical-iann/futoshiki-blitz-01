@@ -29,6 +29,7 @@ def solve_one(n, grid, ineq):
     out_nb = [tuple(x) for x in out_nb]
     in_nb = [tuple(x) for x in in_nb]
     degree = [len(out_nb[i]) + len(in_nb[i]) for i in range(cells)]
+    max_degree = max(degree, default=0)
 
     # Longest inequality chains give hard min/max bounds per cell.
     # The inequality graph of a solvable puzzle is acyclic; iterate
@@ -65,7 +66,10 @@ def solve_one(n, grid, ineq):
                 if not grid[p]:
                     dom0[p] &= ~bit
 
-    def propagate(dom, queue):
+    def propagate(dom, queue, changed=None):
+        # If `changed` is a list, every cell whose domain shrinks is
+        # appended to it (possibly more than once), so callers can
+        # restrict follow-up work to the rows/columns actually touched.
         inq = bytearray(cells)
         dq = []
         for i in queue:
@@ -87,6 +91,8 @@ def solve_one(n, grid, ineq):
                         if pm == 0:
                             return False
                         dom[p] = pm
+                        if changed is not None:
+                            changed.append(p)
                         if not inq[p]:
                             inq[p] = 1
                             dq.append(p)
@@ -101,6 +107,8 @@ def solve_one(n, grid, ineq):
                         if nb == 0:
                             return False
                         dom[b] = nb
+                        if changed is not None:
+                            changed.append(b)
                         if not inq[b]:
                             inq[b] = 1
                             dq.append(b)
@@ -114,18 +122,45 @@ def solve_one(n, grid, ineq):
                         if na == 0:
                             return False
                         dom[a] = na
+                        if changed is not None:
+                            changed.append(a)
                         if not inq[a]:
                             inq[a] = 1
                             dq.append(a)
         return True
 
-    def hidden_singles(dom):
+    def hidden_singles(dom, seed=None):
         """Assign values that fit in only one cell of a row/column.
-        Returns True if anything changed, False if not, None on conflict."""
+        Returns True if anything changed, False if not, None on conflict.
+
+        Worklist version: only rows/columns containing a cell whose
+        domain changed since they were last scanned are rescanned.
+        `seed` lists the cells changed since `dom` was last closed
+        under hidden singles (None = scan every unit, for the first
+        call); untouched units cannot have gained a hidden single or
+        lost a value, so skipping them changes nothing."""
         changed_any = False
-        while True:
+        unit_queue = []
+        in_unit_q = bytearray(len(units))
+
+        def queue_units_of(cell_list):
+            for i in cell_list:
+                for u in (i // n, n + i % n):
+                    if not in_unit_q[u]:
+                        in_unit_q[u] = 1
+                        unit_queue.append(u)
+
+        if seed is None:
+            unit_queue = list(range(len(units)))
+            in_unit_q = bytearray(b"\x01" * len(units))
+        else:
+            queue_units_of(seed)
+        while unit_queue:
             changed = []
-            for unit in units:
+            while unit_queue:
+                u = unit_queue.pop()
+                in_unit_q[u] = 0
+                unit = units[u]
                 seen_once = 0
                 seen_twice = 0
                 for i in unit:
@@ -147,8 +182,13 @@ def solve_one(n, grid, ineq):
                             changed_any = True
             if not changed:
                 return changed_any
-            if not propagate(dom, changed):
+            # Assigned cells plus everything propagation shrinks decide
+            # which units are worth rescanning next round.
+            touched = changed[:]
+            if not propagate(dom, changed, touched):
                 return None
+            queue_units_of(touched)
+        return changed_any
 
     sys.setrecursionlimit(10000)
 
@@ -165,6 +205,8 @@ def solve_one(n, grid, ineq):
                     best = i
                     best_cnt = cnt
                     best_deg = degree[i]
+                    if best_cnt == 2 and best_deg == max_degree:
+                        break  # cannot be beaten, ties keep the first
         if best < 0:
             return dom
         m = dom[best]
@@ -173,8 +215,11 @@ def solve_one(n, grid, ineq):
             m ^= bit
             nd = dom[:]
             nd[best] = bit
-            if propagate(nd, (best,)):
-                hs = hidden_singles(nd)
+            touched = [best]
+            if propagate(nd, (best,), touched):
+                # Parent dom was already hidden-singles-closed, so only
+                # units touched by this guess need rescanning.
+                hs = hidden_singles(nd, touched)
                 if hs is not None:
                     got = search(nd)
                     if got is not None:
@@ -182,7 +227,12 @@ def solve_one(n, grid, ineq):
         return None
 
     dom = dom0[:]
-    if not propagate(dom, range(cells)):
+    # Only singletons (peer elimination) and cells with inequality
+    # neighbours (bound tightening) can trigger anything initially;
+    # any other cell is queued later if its domain actually shrinks.
+    seed = [i for i in range(cells)
+            if dom[i] & (dom[i] - 1) == 0 or degree[i]]
+    if not propagate(dom, seed):
         return grid
     if hidden_singles(dom) is None:
         return grid
